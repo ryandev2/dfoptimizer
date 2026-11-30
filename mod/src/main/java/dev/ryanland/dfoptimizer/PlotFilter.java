@@ -7,7 +7,6 @@ import java.io.Reader;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import net.fabricmc.loader.api.FabricLoader;
@@ -30,9 +29,8 @@ import net.minecraft.world.level.block.entity.BlockEntity;
  * - block entities get no renderer and don't tick client-side (block-precise, also in a section
  *   that is half in view).
  *
- * Plot data comes from CodeClient (see CodeClientBridge), the world border or PlotDetect, and is
- * remembered per plot in config/dfoptimizer.json. Safety: if the player is outside the computed
- * box (stale origin, wrong size), nothing is hidden. Drawing too much beats hiding your own plot.
+ * Plot bounds come from the current world and are reused across mode changes during the visit.
+ * Floating plots may be loaded at different coordinates even on the same node.
  */
 public final class PlotFilter {
 	/**
@@ -63,18 +61,19 @@ public final class PlotFilter {
 		}
 	}
 
-	private record Saved(int x, int z, String size) {}
+	private record Geometry(int x, int z, String size, String source) {
+		View view(String mode) {
+			return viewFor(mode, x, z, size);
+		}
+	}
 
 	private static volatile View view;
 	/** Set by OcclusionCullerMixin; this is how we notice a Sodium version where the hook no longer applies. */
 	public static volatile boolean sodiumHookSeen;
 
 	private static boolean enabled = true;
-	private static final Map<String, Saved> plots = new LinkedHashMap<>();
 	/** Current DF node, from "Sending you to Node N" (each node has its own coordinates). */
 	private static volatile String node = "?";
-	/** Last detection that did not contain the player: logged only once. */
-	private static Object lastRejected;
 	private static final java.util.regex.Pattern NODE = java.util.regex.Pattern.compile("Sending you to (Private )?Node ([A-Za-z0-9_-]+)");
 	private static String lastState = "";
 	/** Short, user-facing version of the state for chat (the full state goes into the log). */
@@ -195,21 +194,12 @@ public final class PlotFilter {
 		return mode == null ? null : new CodeClientBridge.Info(mode, null, null, null, null, chatSession);
 	}
 
-	/** The remembered plot on this node that contains (x, z) (in dev: including the codespace), or null. */
-	private static String savedKeyAt(String mode, int x, int z) {
-		String prefix = node + "|";
-		for (var e : plots.entrySet()) {
-			if (!e.getKey().startsWith(prefix)) continue;
-			Saved s = e.getValue();
-			View v = viewFor(mode, s.x(), s.z(), s.size() != null ? s.size() : "MEGA");
-			if (v != null && v.containsBlock(x, z)) return e.getKey();
-		}
-		return null;
-	}
-
 	// ---- client tick ----
 
-	/** The last plot box the player actually stood in (reset at spawn). */
+	private static Level visitLevel;
+	private static Integer visitPlotId;
+	private static Geometry observed;
+	/** The last plot box the player actually stood in. */
 	private static View confirmed;
 	/** How far outside a confirmed plot the player may be (border push-back, knockback) before it is dropped. */
 	private static final int NEAR = 8;
@@ -218,7 +208,37 @@ public final class PlotFilter {
 		return x >= v.minX() - NEAR && x <= v.maxX() + NEAR && z >= v.minZ() - NEAR && z <= v.maxZ() + NEAR;
 	}
 
+	private static boolean contains(View box, int x, int z) {
+		return box != null && box.containsBlock(x, z);
+	}
+
+	private static boolean matches(View box, int x, int z) {
+		return box != null && (box.containsBlock(x, z) || box.equals(confirmed) && near(box, x, z));
+	}
+
+	private static void clearVisit() {
+		observed = null;
+		confirmed = null;
+		visitPlotId = null;
+		PlotDetect.reset();
+	}
+
+	private static Geometry liveGeometry(CodeClientBridge.Info plot, View border) {
+		if (plot.x() != null && plot.z() != null && plot.size() != null && SIZES.containsKey(plot.size())) {
+			return new Geometry(plot.x(), plot.z(), plot.size(), "CodeClient");
+		}
+		if (border == null) return null;
+		String width = sizeFromWidth(border.maxX() - border.minX() - 2 * PAD);
+		String depth = sizeFromWidth(border.maxZ() - border.minZ() - 2 * PAD);
+		return width != null && width.equals(depth)
+				? new Geometry(border.minX() + PAD, border.minZ() + PAD, width, "border") : null;
+	}
+
 	static void tick(Minecraft mc) {
+		if (mc.level != visitLevel) {
+			visitLevel = mc.level;
+			clearVisit();
+		}
 		View next = null;
 		String state;
 		if (!enabled) {
@@ -231,78 +251,45 @@ public final class PlotFilter {
 			state = "not on DiamondFire";
 			summary = "not on DiamondFire";
 		} else {
-			// Mode: from CodeClient if present, otherwise from DF chat (see onGameMessage).
 			CodeClientBridge.Info p = CodeClientBridge.available() ? CodeClientBridge.read() : chatInfo(mc);
 			var hook = debugTick;
 			if (hook != null) hook.accept(mc, p == null ? "lobby" : p.mode());
 			if (p == null) {
-				confirmed = null;
+				clearVisit();
 				state = "not on a plot";
 				summary = "not on a plot";
 			} else {
-				boolean playOrBuild = p.mode().equals("Play") || p.mode().equals("Build");
-				// Sources for origin and size, in order: CodeClient (live), a plot-sized world border,
-				// the codespace strip (PlotDetect, also works without dev), memory.
-				View border = borderView(mc.level);
-				String borderSize = border == null ? null : sizeFromWidth(border.maxX() - border.minX() - 2 * PAD);
-				Integer bx = borderSize != null ? border.minX() + PAD : null, bz = borderSize != null ? border.minZ() + PAD : null;
-				PlotDetect.Result d = playOrBuild && p.x() == null && bx == null ? PlotDetect.current(mc, p.handle()) : null;
-				String dSize = d == null ? null : d.size();
-				Integer dx = dSize != null ? d.originX() : null, dz = dSize != null ? d.originZ() : null;
-
-				// Key: node + origin (CodeClient often doesn't know the plot id, and nodes share
-				// coordinates). Without an origin: the remembered plot on this node you are standing on.
-				Integer cx = p.x() != null ? p.x() : bx != null ? bx : dx, cz = p.z() != null ? p.z() : bz != null ? bz : dz;
-				String key = cx != null && cz != null ? node + "|" + cx + "," + cz : savedKeyAt(p.mode(), mc.player.getBlockX(), mc.player.getBlockZ());
-				Saved saved = key == null ? null : plots.get(key);
-				Integer ox = cx != null ? cx : saved != null ? saved.x() : null;
-				Integer oz = cz != null ? cz : saved != null ? saved.z() : null;
-
-				// Size: CodeClient, seen before (saved), the border, the detection.
-				String size = p.size() != null ? p.size() : saved != null && saved.size() != null ? saved.size() : borderSize != null ? borderSize : dSize;
-				String sizeSource = p.size() != null ? "CodeClient" : saved != null && saved.size() != null ? "saved" : borderSize != null ? "border" : dSize != null ? "detected" : null;
-				if (key != null && ox != null && oz != null) {
-					remember(key, ox, oz, size);
-					saved = plots.get(key);
+				if (p.id() != null && !Objects.equals(p.id(), visitPlotId)) {
+					clearVisit();
+					visitPlotId = p.id();
 				}
-				boolean dev = p.mode().equals("Dev");
-				String where = p.mode() + " on " + (key != null ? "node " + key.replace("|", ", plot origin ") : "node " + node);
-				View plot = ox != null && oz != null && size != null ? viewFor(p.mode(), ox, oz, size) : null;
-				boolean assumed = false;
-				if (plot != null) {
-					next = plot;     // size known: the plot (in dev plus your own codespace)
-				} else if (border != null) {
-					next = border;   // non-standard size (world plot etc.): the border itself
-				} else if (ox != null && oz != null && viewFor(p.mode(), ox, oz, "MEGA") != null) {
-					// no border and no size: assume Mega, so your own plot is never hidden
-					next = viewFor(p.mode(), ox, oz, "MEGA");
-					size = "MEGA";
-					assumed = true;
-				}
-				// Everything except CodeClient (border, detection, memory) only applies when you are really
-				// standing on it. Otherwise a wrong guess hides everything around you.
 				int px = mc.player.getBlockX(), pz = mc.player.getBlockZ();
-				if (next != null && next.containsBlock(px, pz)) {
-					confirmed = next;
-				} else if (next != null && next.equals(confirmed) && near(next, px, pz)) {
-					// Already stood on this plot: walking into the border (DF teleports you back) does
-					// not make it a wrong guess, so keep it instead of showing everything for a moment.
-				} else if (next != null && p.x() == null) {
-					if (d != null && d != lastRejected) DFOptimizerClient.LOG.info("Plot filter: detected plot {},{} does not contain the player; glass per column from the strip: {}",
-							d.originX(), d.originZ(), PlotDetect.glassProfile(mc.level, d.lastGlassX() - 20, mc.player.getBlockX(), mc.player.getBlockZ()));
-					lastRejected = d;
-					next = null;
+				String mode = p.mode();
+				View border = borderView(mc.level);
+				Geometry geometry = liveGeometry(p, border);
+				if (geometry == null || !matches(geometry.view(mode), px, pz)) {
+					geometry = observed != null && matches(observed.view(mode), px, pz) ? observed : null;
 				}
-				if (next != null) {
-					summary = "showing only this plot" + (dev ? " and your codespace" : "");
-					state = String.format("%s, %s (%s)%s: visible x %d..%d, z %d..%d", where,
-							size == null ? "size from border" : size,
-							assumed ? "assumed, no border seen yet" : sizeSource == null ? "border" : sizeSource,
-							border == null ? ", no border" : String.format(", border x %d..%d z %d..%d", border.minX() + PAD, border.maxX() - PAD, border.minZ() + PAD, border.maxZ() - PAD),
-							next.minX(), next.maxX(), next.minZ(), next.maxZ());
-				} else {
-					state = p.mode() + ": plot bounds unknown, nothing hidden";
+				if (geometry == null && !matches(border, px, pz)) {
+					PlotDetect.Bounds found = PlotDetect.current(mc, mode, p.handle());
+					if (found != null) {
+						Geometry detected = new Geometry(found.x(), found.z(), found.size(), found.source());
+						if (matches(detected.view(mode), px, pz)) geometry = detected;
+					}
+				}
+				next = geometry != null ? geometry.view(mode) : matches(border, px, pz) ? border : null;
+				if (contains(next, px, pz)) {
+					observed = geometry;
+					confirmed = next;
+				}
+				if (next == null) {
+					state = mode + ": plot bounds unknown, nothing hidden";
 					summary = "plot not detected yet, nothing hidden";
+				} else {
+					summary = "showing only this plot" + ("Dev".equals(mode) ? " and your codespace" : "");
+					String source = geometry == null ? "border" : geometry.size() + " (" + geometry.source() + ")";
+					state = String.format("%s on node %s, %s: visible x %d..%d, z %d..%d",
+							mode, node, source, next.minX(), next.maxX(), next.minZ(), next.maxZ());
 				}
 			}
 		}
@@ -354,10 +341,10 @@ public final class PlotFilter {
 		Path file = config();
 		boolean migrate = false;
 		if (!Files.exists(file)) {
-			// one-time: the config file of the pre-release name, including the remembered plots
+			// One-time import of settings from the pre-release name.
 			Path old = file.resolveSibling("blockdrift-chests.json");
 			if (!Files.exists(old)) return;
-			DFOptimizerClient.LOG.info("Migrating settings and saved plots from {}", old.getFileName());
+			DFOptimizerClient.LOG.info("Migrating settings from {}", old.getFileName());
 			file = old;
 			migrate = true;
 		}
@@ -367,24 +354,10 @@ public final class PlotFilter {
 			if (o.has("plotFilter")) enabled = o.get("plotFilter").getAsBoolean();
 			if (o.has("fastChests")) DFOptimizerClient.loadFastChests(o.get("fastChests").getAsBoolean());
 			if (o.has("signTextDistance")) DFOptimizerClient.loadSignTextDistance(o.get("signTextDistance").getAsInt());
-			if (o.has("plots")) {
-				for (var e : o.getAsJsonObject("plots").entrySet()) {
-					if (!e.getKey().contains("|")) continue; // from before the node-based keys
-					JsonObject p = e.getValue().getAsJsonObject();
-					String size = p.has("size") && !p.get("size").isJsonNull() ? p.get("size").getAsString() : null;
-					plots.put(e.getKey(), new Saved(p.get("x").getAsInt(), p.get("z").getAsInt(), size));
-				}
-			}
 		} catch (Exception e) {
 			DFOptimizerClient.LOG.warn("Could not read {}, using defaults: {}", file, e.toString());
 		}
 		if (migrate) save();
-	}
-
-	private static void remember(String key, int x, int z, String size) {
-		Saved now = new Saved(x, z, size);
-		if (now.equals(plots.put(key, now))) return;
-		save();
 	}
 
 	static void save() {
@@ -392,15 +365,6 @@ public final class PlotFilter {
 		o.addProperty("plotFilter", enabled);
 		o.addProperty("fastChests", DFOptimizerClient.fastChests());
 		o.addProperty("signTextDistance", DFOptimizerClient.signTextDistance());
-		JsonObject ps = new JsonObject();
-		plots.forEach((id, s) -> {
-			JsonObject p = new JsonObject();
-			p.addProperty("x", s.x());
-			p.addProperty("z", s.z());
-			p.addProperty("size", s.size());
-			ps.add(id, p);
-		});
-		o.add("plots", ps);
 		Path file = config();
 		try {
 			Files.createDirectories(file.getParent());

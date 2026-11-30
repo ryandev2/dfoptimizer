@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2
+
+- **DiamondFire 9.0 floating plots**: the plot filter finds the plot at its current location and keeps the
+  confirmed bounds when you switch between dev, build and play during the same visit.
+- **Plot detection when joining in play mode**: the filter can now recognise the generated east edge even
+  when the codespace is out of view, including Mega plots with blocks at y=0.
+
 ## 1.0.1
 
 - **Plot detection without code**: plots are now also recognised by the stone outline on the codespace floor, so the

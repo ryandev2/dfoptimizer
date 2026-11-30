@@ -21,11 +21,13 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
  * An empty codespace has no glass, but every codespace has a stone U on its floor (see detectU),
  * so that is tried first.
  *
- * Searches westwards from the player, loaded chunks only. PlotFilter only uses the result when
- * the player stands inside the detected plot.
+ * Searches loaded chunks westwards, including from the east side of the player's codespace in dev.
  */
 final class PlotDetect {
-	record Result(int lastGlassX, int stripMinZ, int stripMaxZ, boolean minComplete, boolean maxComplete, int columnsWest) {
+	record Bounds(int x, int z, String size, String source) {}
+
+	record Result(int lastGlassX, int stripMinZ, int stripMaxZ, boolean minComplete, boolean maxComplete,
+			int columnsWest, boolean columnsComplete) {
 		boolean zComplete() {
 			return minComplete && maxComplete;
 		}
@@ -46,11 +48,16 @@ final class PlotDetect {
 
 		/** null when not certain (strip edge not loaded, or not a standard length). */
 		String size() {
+			if (!minComplete && !maxComplete) return null;
 			if (columnsWest > 12) return "MEGA";
-			if (zComplete()) return PlotFilter.sizeFromWidth(stripLength() - 1);
+			if (zComplete()) {
+				String size = PlotFilter.sizeFromWidth(stripLength() - 1);
+				if ("BASIC".equals(size) || "LARGE".equals(size)) return size;
+				return columnsComplete && "MASSIVE".equals(size) ? size : null;
+			}
 			// One end not loaded (distant chunks), but the strip is already longer than Large and the
 			// pattern is 20 wide (not Mega): then it is Massive (seen without Sodium).
-			if ((minComplete || maxComplete) && stripLength() > 101 + 3) return "MASSIVE";
+			if (columnsComplete && stripLength() > 101 + 3) return "MASSIVE";
 			return null;
 		}
 	}
@@ -59,59 +66,65 @@ final class PlotDetect {
 	/** Height of the codespace floor (measured: 49); a little margin in case a node differs. */
 	private static final int FLOOR_MIN_Y = 45, FLOOR_MAX_Y = 53;
 	/**
-	 * First every 2 s for a minute (chunks still loading). After that only once the player has moved
+	 * Start with quick retries while chunks arrive, then retry every 2 s. After MAX_TRIES, retry once the player has moved
 	 * 32 blocks: on a Mega plot the server only loads ~8 chunks around you, so the codespace only
 	 * comes into view when you walk towards the west side (spawn can be 1000 blocks away).
 	 */
 	private static final int MAX_TRIES = 30, MOVE = 32;
 
 	private static Object session;
-	private static Result result;
+	private static Level level;
+	private static Bounds result;
 	private static int wait, tries, lastX, lastZ;
 
 	private PlotDetect() {}
 
-	/** Restarts per plot visit (every 2 s until certain, at most MAX_TRIES); logs the result or the failure. */
-	static Result current(Minecraft mc, Object session) {
-		if (session != PlotDetect.session) {
+	static void reset() {
+		session = null;
+		level = null;
+		result = null;
+	}
+
+	/** Restarts per visit or mode; searches loaded chunks until it has matching bounds. */
+	static Bounds current(Minecraft mc, String mode, Object session) {
+		if (session != PlotDetect.session || mc.level != level) {
 			PlotDetect.session = session;
+			level = mc.level;
 			result = null;
 			tries = 0;
-			wait = 40;
+			wait = 10;
 		}
 		if (result != null || mc.level == null || mc.player == null) return result;
 		if (--wait > 0) return null;
-		wait = 40;
+		wait = tries < 3 ? 10 : 40;
 		int px = mc.player.getBlockX(), pz = mc.player.getBlockZ();
 		if (tries >= MAX_TRIES && Math.abs(px - lastX) < MOVE && Math.abs(pz - lastZ) < MOVE) return null;
 		lastX = px;
 		lastZ = pz;
 		tries++;
-		Result r = detect(mc.level, px, pz);
+		int startX = "Dev".equals(mode) ? loadedEast(mc.level, px, pz) : px;
+		Result r = detect(mc.level, startX, pz);
 		// Only lock it in once it is certain: without Sodium distant chunks load more slowly, and a
 		// strip with one end not loaded yet gives no size.
-		if (r != null && r.size() != null) {
-			result = r;
+		PlotFilter.View bounds = r == null ? null : PlotFilter.viewFor(mode, r.originX(), r.originZ(), r.size());
+		if (bounds != null && bounds.containsBlock(px, pz)) {
+			result = new Bounds(r.originX(), r.originZ(), r.size(), "codespace");
 			DFOptimizerClient.LOG.info("Plot detection (player {},{}): origin {},{}, {} (strip z {}..{}, length {}, {} glass columns, attempt {})",
 					px, pz, r.originX(), r.originZ(), r.size(), r.stripMinZ(), r.stripMaxZ(), r.stripLength(), r.columnsWest(), tries);
-		} else if (tries == MAX_TRIES) {
-			DFOptimizerClient.LOG.info("Plot detection: after {} attempts no complete codespace strip west of {},{}{}; glass per column from x {}: {}", tries, px, pz,
-					r == null ? "" : String.format(" (found strip z %d..%d, but its edge is not loaded)", r.stripMinZ(), r.stripMaxZ()),
-					px - 150, glassProfile(mc.level, px - 150, px + 49, pz));
+		} else if (!"Dev".equals(mode)) {
+			result = FloatingPlotDetect.detect(mc.level, px, pz);
+		}
+		if (result == null && tries == MAX_TRIES) {
+			DFOptimizerClient.LOG.info("Plot detection: after {} attempts no matching codespace near {},{}{}", tries, px, pz,
+					r == null ? "" : String.format(" (candidate strip z %d..%d)", r.stripMinZ(), r.stripMaxZ()));
 		}
 		return result;
 	}
 
-	/** For the log when a detection does not contain the player: glass per column between strip and player. */
-	static String glassProfile(Level level, int fromX, int toX, int z) {
-		Map<Long, Integer> cache = new HashMap<>();
-		StringBuilder sb = new StringBuilder();
-		for (int x = fromX; x <= toX && x - fromX < 200; x++) {
-			if (!loaded(level, x, z)) { sb.append(' '); continue; }
-			int g = glass(level, cache, x, z);
-			sb.append(g == 0 ? '.' : g > 9 ? '+' : Character.forDigit(g, 10));
-		}
-		return sb.toString();
+	private static int loadedEast(Level level, int x, int z) {
+		int limit = x + PlotFilter.SIZES.get("MEGA").codeWidth();
+		while (x < limit && loaded(level, x + 1, z)) x++;
+		return x;
 	}
 
 	/** The stone U first (also there in an empty codespace), then the glass layers (underground code). */
@@ -160,7 +173,7 @@ final class PlotDetect {
 		if (!mega && width != 20) return null;
 		if (mega && !size.equals("MASSIVE")) return null;
 		int originX = x + width;
-		return new Result(originX - 2, minZ, maxZ, true, true, mega ? 100 : COLUMNS);
+		return new Result(originX - 2, minZ, maxZ, true, true, mega ? 100 : COLUMNS, true);
 	}
 
 	/** Length of the stone leg eastwards from (x, z), or -1 when its end is not loaded. */
@@ -194,6 +207,7 @@ final class PlotDetect {
 		int columns = 0;
 		while (columns < 120 && loaded(level, last - columns * PERIOD, pz)
 				&& glass(level, cache, last - columns * PERIOD, pz) >= GLASS_PER_COLUMN) columns++;
+		boolean columnsComplete = columns < 120 && loaded(level, last - columns * PERIOD, pz);
 
 		// z ends of the strip along the easternmost glass column
 		int minZ = pz, maxZ = pz;
@@ -208,7 +222,7 @@ final class PlotDetect {
 			if (glass(level, cache, last, maxZ + 1) < GLASS_PER_COLUMN) break;
 			maxZ++;
 		}
-		return new Result(last, minZ, maxZ, minComplete, maxComplete, columns);
+		return new Result(last, minZ, maxZ, minComplete, maxComplete, columns, columnsComplete);
 	}
 
 	/**
@@ -217,6 +231,8 @@ final class PlotDetect {
 	 * layer has one); the in-between columns keep a glass floor in a build from matching.
 	 */
 	private static boolean isStripEnd(Level level, Map<Long, Integer> cache, int x, int z) {
+		// The first loaded strip column is not necessarily its east edge (especially on Mega).
+		if (!loaded(level, x + PERIOD, z) || glass(level, cache, x + PERIOD, z) >= GLASS_PER_COLUMN) return false;
 		for (int i = 0; i < COLUMNS; i++) {
 			int gx = x - i * PERIOD;
 			if (!loaded(level, gx - 2, z) || !loaded(level, gx, z)) return false;
@@ -227,7 +243,7 @@ final class PlotDetect {
 		return true;
 	}
 
-	private static boolean loaded(Level level, int x, int z) {
+	static boolean loaded(Level level, int x, int z) {
 		return level.getChunkSource().getChunk(x >> 4, z >> 4, ChunkStatus.FULL, false) != null;
 	}
 
