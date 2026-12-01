@@ -16,7 +16,7 @@ import org.jspecify.annotations.Nullable;
  * Recognises a chest in a DiamondFire codespace: a parameter chest sits directly on top of a
  * code block, and every code block has its sign as a wall sign directly to the west (x-1).
  *
- * All three must match, and the client must be connected to mcdiamondfire.com. Code block
+ * All three must match, and the client must be connected to DiamondFire. Code block
  * materials such as oak_planks, cobblestone and iron_block are ordinary building blocks, so the
  * material alone is too loose. With the sign as well, and only on DF, chests in builds, in
  * singleplayer and on other servers stay vanilla (with their lid animation).
@@ -92,8 +92,8 @@ public final class Codespace {
 		int colon = s.lastIndexOf(':');
 		if (colon >= 0 && s.indexOf(':') == colon) s = s.substring(0, colon);
 		if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
-		return 
-			s.equals("mcdiamondfire.com") || s.endsWith(".mcdiamondfire.com") ||
-			s.equals("mcdiamondfire.net") || s.endsWith(".mcdiamondfire.net");
+		return s.equals("mcdiamondfire.com") || s.endsWith(".mcdiamondfire.com")
+				|| s.equals("mcdiamondfire.net") || s.endsWith(".mcdiamondfire.net")
+				|| s.endsWith(".diamondfire.games");
 	}
 }
