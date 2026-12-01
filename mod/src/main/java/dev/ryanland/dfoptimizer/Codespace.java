@@ -92,6 +92,8 @@ public final class Codespace {
 		int colon = s.lastIndexOf(':');
 		if (colon >= 0 && s.indexOf(':') == colon) s = s.substring(0, colon);
 		if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
-		return s.equals("mcdiamondfire.com") || s.endsWith(".mcdiamondfire.com");
+		return 
+			s.equals("mcdiamondfire.com") || s.endsWith(".mcdiamondfire.com") ||
+			s.equals("mcdiamondfire.net") || s.endsWith(".mcdiamondfire.net");
 	}
 }
