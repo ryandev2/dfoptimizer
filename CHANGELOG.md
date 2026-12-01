@@ -2,10 +2,11 @@
 
 ## 1.0.3
 
-- **DiamondFire join addresses**: plot filtering now works when you join through a `*.diamondfire.games`
-  plot handle or a `mcdiamondfire.net` address.
-- **Plot detection**: checked floating-plot codespace coordinates against the observed plot grid and
-  improved the fallback when CodeClient's coordinates are out of date.
+- **DiamondFire join addresses**: plot filtering now works with `mcdiamondfire.net` addresses
+  ([#2](https://github.com/ryandev2/dfoptimizer/pull/2)) and `*.diamondfire.games` plot handles
+  ([#3](https://github.com/ryandev2/dfoptimizer/pull/3)).
+- **Plot detection**: codespace matches on floating plots now have to line up with the observed
+  plot grid. A valid world border can take over when CodeClient returns stale coordinates.
 
 ## 1.0.2
 
