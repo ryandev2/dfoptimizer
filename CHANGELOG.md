@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.4
+
+- **DiamondFire join addresses**: plot filtering now works when you join through a `*.diamondfire.games`
+  plot handle or a `mcdiamondfire.net` address.
+- **Plot detection**: checked floating-plot codespace coordinates against the observed plot grid and
+  improved the fallback when CodeClient's coordinates are out of date.
+
 ## 1.0.2
 
 - **DiamondFire 9.0 floating plots**: the plot filter finds the plot at its current location and keeps the
