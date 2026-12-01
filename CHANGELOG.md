@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.4
+## 1.0.3
 
 - **DiamondFire join addresses**: plot filtering now works when you join through a `*.diamondfire.games`
   plot handle or a `mcdiamondfire.net` address.
